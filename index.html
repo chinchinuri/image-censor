@@ -116,6 +116,7 @@
             <div class="btn-group">
                 <button class="tool-btn active" data-mode="blur" title="Розмиття">🌫️ Розмиття</button>
                 <button class="tool-btn" data-mode="pixelate" title="Пікселі">🔲 Пікселі</button>
+                <button class="tool-btn" data-mode="hexblur" title="Шестикутники з розмиттям">⬡ Соти</button>
                 <button class="tool-btn" data-mode="blackout" title="Чорна цензура">⬛ Заливка</button>
                 <button class="tool-btn" data-mode="colorfill" title="Колірне маскування">🎨 Колір</button>
                 <button class="tool-btn" data-mode="sticker" title="Стікер">🎭 Стікер</button>
@@ -652,6 +653,13 @@
                 ctx.drawImage(off, 0, 0, off.width, off.height, x, y, w, h);
                 ctx.imageSmoothingEnabled = true;
                 ctx.restore();
+            } else if (currentMode === 'hexblur') {
+                const r = getHexRadius(strength);
+                applyHexMosaic(x, y, w, h, r, (mCtx, ox, oy) => {
+                    mCtx.fillStyle = '#fff';
+                    createPath(mCtx, x - ox, y - oy, w, h, shapeToUse);
+                    mCtx.fill();
+                });
             } else if (currentMode === 'blackout' || currentMode === 'colorfill') {
                 ctx.save();
                 createPath(ctx, x, y, w, h, shapeToUse);
@@ -663,8 +671,102 @@
             if (saveHistory) pushHistory();
         }
 
+        // Радіус шестикутника залежно від сили та розміру зображення
+        function getHexRadius(strength) {
+            return Math.max(4, Math.floor(strength * (canvas.width / 1000)));
+        }
+
+        // Мозаїка з шестикутників з розмиттям.
+        // drawMask(mCtx, offsetX, offsetY) малює білу маску області у локальних координатах.
+        function applyHexMosaic(x, y, w, h, r, drawMask) {
+            const pad = r * 2;
+            const cropX = Math.max(0, Math.floor(x - pad)), cropY = Math.max(0, Math.floor(y - pad));
+            const cropW = Math.min(canvas.width - cropX, Math.ceil(w + pad * 2));
+            const cropH = Math.min(canvas.height - cropY, Math.ceil(h + pad * 2));
+            if (cropW <= 0 || cropH <= 0) return;
+
+            // 1. Розмите джерело: колір у центрі клітинки ≈ її середній колір
+            const src = document.createElement('canvas');
+            src.width = cropW; src.height = cropH;
+            const sCtx = src.getContext('2d', { willReadFrequently: true });
+            sCtx.filter = `blur(${Math.max(2, r * 0.6)}px)`;
+            sCtx.drawImage(canvas, -cropX, -cropY);
+            const data = sCtx.getImageData(0, 0, cropW, cropH).data;
+
+            // 2. Сітка шестикутників (вершиною догори), прив'язана до координат зображення
+            const hex = document.createElement('canvas');
+            hex.width = cropW; hex.height = cropH;
+            const hCtx = hex.getContext('2d');
+            hCtx.lineWidth = 1;
+            const hexW = Math.sqrt(3) * r, stepY = 1.5 * r;
+            const rowStart = Math.floor(cropY / stepY) - 1;
+            const rowEnd = Math.ceil((cropY + cropH) / stepY) + 1;
+            for (let row = rowStart; row <= rowEnd; row++) {
+                const cy = row * stepY - cropY;
+                const shift = (Math.abs(row) % 2) ? hexW / 2 : 0;
+                const colStart = Math.floor((cropX - shift) / hexW) - 1;
+                const colEnd = Math.ceil((cropX + cropW - shift) / hexW) + 1;
+                for (let col = colStart; col <= colEnd; col++) {
+                    const cx = col * hexW + shift - cropX;
+                    const px = Math.min(cropW - 1, Math.max(0, Math.round(cx)));
+                    const py = Math.min(cropH - 1, Math.max(0, Math.round(cy)));
+                    const i = (py * cropW + px) * 4;
+                    hCtx.fillStyle = hCtx.strokeStyle = `rgb(${data[i]},${data[i + 1]},${data[i + 2]})`;
+                    hCtx.beginPath();
+                    for (let k = 0; k < 6; k++) {
+                        const a = Math.PI / 180 * (60 * k - 30);
+                        hCtx.lineTo(cx + r * Math.cos(a), cy + r * Math.sin(a));
+                    }
+                    hCtx.closePath();
+                    hCtx.fill();
+                    hCtx.stroke(); // прибирає тонкі шви між сотами
+                }
+            }
+
+            // 3. Пом'якшуємо межі між клітинками
+            const out = document.createElement('canvas');
+            out.width = cropW; out.height = cropH;
+            const outCtx = out.getContext('2d');
+            outCtx.filter = `blur(${Math.max(1, r * 0.15)}px)`;
+            outCtx.drawImage(hex, 0, 0);
+
+            // 4. Маска за формою з м'яким краєм
+            const maskCanvas = document.createElement('canvas');
+            maskCanvas.width = cropW; maskCanvas.height = cropH;
+            const mCtx = maskCanvas.getContext('2d');
+            mCtx.filter = `blur(${Math.max(2, Math.floor(r * 0.3))}px)`;
+            drawMask(mCtx, cropX, cropY);
+
+            outCtx.filter = 'none';
+            outCtx.globalCompositeOperation = 'destination-in';
+            outCtx.drawImage(maskCanvas, 0, 0);
+            ctx.drawImage(out, cropX, cropY);
+        }
+
         function applyBrushEffect() {
             const bWidth = Math.max(5, parseInt(strengthSlider.value, 10) * (canvas.width / 500));
+
+            if (currentMode === 'hexblur') {
+                const xs = brushPoints.map(p => p.x), ys = brushPoints.map(p => p.y);
+                const half = bWidth / 2;
+                const bx = Math.min(...xs) - half, by = Math.min(...ys) - half;
+                const bw = Math.max(...xs) - Math.min(...xs) + bWidth;
+                const bh = Math.max(...ys) - Math.min(...ys) + bWidth;
+                const r = getHexRadius(parseInt(strengthSlider.value, 10));
+                applyHexMosaic(bx, by, bw, bh, r, (mCtx, ox, oy) => {
+                    mCtx.strokeStyle = '#fff';
+                    mCtx.lineWidth = bWidth;
+                    mCtx.lineCap = 'round';
+                    mCtx.lineJoin = 'round';
+                    mCtx.beginPath();
+                    mCtx.moveTo(brushPoints[0].x - ox, brushPoints[0].y - oy);
+                    for (let i = 1; i < brushPoints.length; i++) mCtx.lineTo(brushPoints[i].x - ox, brushPoints[i].y - oy);
+                    mCtx.stroke();
+                });
+                pushHistory();
+                return;
+            }
+
             ctx.save();
             ctx.lineWidth = bWidth;
             ctx.lineCap = 'round';
